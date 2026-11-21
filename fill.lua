@@ -1,7 +1,6 @@
 local core = BankStack
 
 local encode_bagslot = core.encode_bagslot
-local decode_bagslot = core.decode_bagslot
 
 local bag_ids = core.bag_ids
 
@@ -54,33 +53,12 @@ function core.Fill(source_bags, target_bags, reverse, can_move, should_halt)
 	for _, bag, slot in core.IterateBags(source_bags, not reverse, "withdraw") do
 		local bagslot = encode_bagslot(bag, slot)
 		if should_halt(bag_ids[bagslot], bag, slot) then break end
-		local target_bag, target_slot = decode_bagslot(empty_slots[1])
-		if
-			not core.IsIgnored(bag, slot)
-			and bag_ids[bagslot]
-			and core.CanItemGoInBag(bag, slot, target_bag)
-			and can_move(bag_ids[bagslot], bag, slot)
-		then
-			core.AddMove(bagslot, table.remove(empty_slots, 1))
+		if not core.IsIgnored(bag, slot) and bag_ids[bagslot] and can_move(bag_ids[bagslot], bag, slot) then
+			local target = core.TakeEmptySlot(empty_slots, bag, slot)
+			if target then core.AddMove(bagslot, target) end
 		end
 	end
 	wipe(empty_slots)
-end
-
-local function is_squashed(bags, reverse)
-	--Bags are "squashed" if they contain only a contiguous set of items starting at the front of the bag
-	local was_filled = true
-	for _, bag, slot in core.IterateBags(bags, reverse, "deposit") do
-		local bagslot = encode_bagslot(bag, slot)
-		if not core.IsIgnored(bag, slot) then
-			if not was_filled and bag_ids[bagslot] then
-				-- last slot was empty, this slot is not, therefore a gap exists
-				return false
-			end
-			was_filled = bag_ids[bagslot]
-		end
-	end
-	return true
 end
 
 function core.Squash(bags, reverse, can_move)
@@ -88,11 +66,22 @@ function core.Squash(bags, reverse, can_move)
 	if reverse == nil then
 		reverse = core.db.backfill
 	end
-	return core.Fill(bags, bags, reverse, can_move, function(itemid, bag, slot)
-		if is_squashed(bags, reverse) then
-			return true
+	local ordered, position = {}, {}
+	for _, bag in ipairs(bags) do
+		if not position[bag] then
+			table.insert(ordered, bag)
+			position[bag] = #ordered
 		end
-		return default_should_halt(itemid, bag, slot)
+	end
+	return core.Fill(ordered, ordered, reverse, can_move, function(_, bag, slot)
+		-- Sources are visited from the far end. Discard holes we've already passed.
+		while #empty_slots > 0 do
+			local target_bag, target_slot = core.decode_bagslot(empty_slots[#empty_slots])
+			local delta = target_bag == bag and (target_slot - slot) or (position[target_bag] - position[bag])
+			if (reverse and delta > 0) or (not reverse and delta < 0) then return false end
+			table.remove(empty_slots)
+		end
+		return true
 	end)
 end
 

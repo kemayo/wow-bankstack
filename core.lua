@@ -553,10 +553,17 @@ do
 	end
 end
 
+function core.CanDepositWithoutLosingRefund(bag, slot, target_bag)
+	if not core.has_account_bank or not is_account_bag(target_bag) or is_account_bag(bag) then return true end
+	local location = core.bag_itemlocation[encode_bagslot(bag, slot)]
+	return location and C_Item.DoesItemExist(location) and not C_Item.CanBeRefunded(location)
+end
+
 function core.CanItemGoInBag(bag, slot, target_bag)
 	local bagslot = encode_bagslot(bag, slot)
 	local item = core.bag_ids[bagslot]
 
+	if not core.CanDepositWithoutLosingRefund(bag, slot, target_bag) then return false end
 	if is_guild_bank_bag(target_bag) then
 		-- TODO: respect restrictions on the account tabs set in the blizzard UI
 		-- Almost anything can go in a guild bank or the account bank... apart from:
@@ -569,13 +576,16 @@ function core.CanItemGoInBag(bag, slot, target_bag)
 		end
 		return true
 	end
-	if core.has_new_bank and BTSI and is_bank_bag(target_bag) then
-		if core.db.ignore_blizzard then
-			return BTSI:IsItemLocationSuitableForTab(core.bag_itemlocation[bagslot], target_bag)
+	if core.has_new_bank and is_bank_bag(target_bag) then
+		local bankType = is_account_bag(target_bag) and Enum.BankType.Account or Enum.BankType.Character
+		local location = core.bag_itemlocation[bagslot]
+		if not location or not C_Bank.CanViewBank(bankType) or not C_Bank.IsItemAllowedInBankType(bankType, location) then
+			return false
 		end
-		-- This is filtering out the actually-impossible, not just preference-based:
-		local bankType = BTSI:GetBankTypeForTab(target_bag)
-		return bankType and C_Bank.CanViewBank(bankType) and C_Bank.IsItemAllowedInBankType(bankType, core.bag_itemlocation[bagslot])
+		if BTSI and core.db.ignore_blizzard then
+			return BTSI:IsItemSuitableForTab(item, target_bag, bankType)
+		end
+		return true
 	end
 	-- This is either a pre-11.2.0 bank-bag or a player-bag
 	-- since we now know this isn't a guild bank we can just use the bag id provided
@@ -603,6 +613,19 @@ function core.CanItemGoInBag(bag, slot, target_bag)
 
 	local bag_family = select(2, C_Container.GetContainerNumFreeSlots(target_bag))
 	return bag_family == 0 or bit.band(item_family, bag_family) > 0
+end
+
+function core.TakeEmptySlot(empty, bag, slot, reverse, rejected)
+	rejected = rejected or {}
+	for i = 1, #empty do
+		local index = reverse and (#empty - i + 1) or i
+		local target = empty[index]
+		local target_bag = decode_bagslot(target)
+		if not core.bag_ids[target] and not rejected[target_bag] then
+			if core.CanItemGoInBag(bag, slot, target_bag) then return table.remove(empty, index) end
+			rejected[target_bag] = true
+		end
+	end
 end
 
 function core.IsIgnored(bag, slot)
@@ -777,8 +800,59 @@ function core.AddMove(source, destination)
 	table.insert(moves, 1, encode_move(source, destination))
 end
 
-local last_itemid, last_destination, lock_stop, last_move, move_retries
+local lock_stop, last_move, move_retries
+local pending_drop
 local move_tracker = {}
+
+local function cursor_item_key()
+	local kind, itemid = GetCursorInfo()
+	if kind ~= "item" then return end
+	if not core.has_account_bank then return itemid end
+	local location = C_Cursor and C_Cursor.GetCursorItem()
+	if location and C_Item.DoesItemExist(location) then return C_Item.GetItemGUID(location), location end
+end
+
+local function slot_item_key(bag, slot)
+	if C_Item.GetItemGUID then
+		local location = core.bag_itemlocation[encode_bagslot(bag, slot)]
+		if location and C_Item.DoesItemExist(location) then return C_Item.GetItemGUID(location) end
+	end
+	return core.GetItemLink(bag, slot)
+end
+
+local function finish_pending_drop()
+	local drop = pending_drop
+	local bag, slot = decode_bagslot(drop.target)
+	local _, count, locked = core.GetItemInfo(bag, slot)
+	local itemid = core.GetItemID(bag, slot)
+	local cursor = GetCursorInfo()
+	if not cursor and not locked and itemid == drop.itemid and count == drop.final_count then
+		pending_drop = nil
+		return true
+	end
+	if GetTime() - drop.started > MAX_MOVE_TIME then return core.StopStacking(L.confused) end
+	WAIT_TIME = core.db.processing_delay
+	if cursor then
+		local key, location = cursor_item_key()
+		if cursor ~= "item" or drop.key ~= key then return core.StopStacking(L.confused) end
+		if locked then return end
+		if itemid ~= drop.target_id or (itemid and (count ~= drop.target_count or slot_item_key(bag, slot) ~= drop.target_key)) then
+			return core.StopStacking(L.confused)
+		end
+		if core.has_account_bank then
+			local source_bag, source_slot = decode_bagslot(drop.source)
+			if drop.swapping and not location:IsEqualToBagAndSlot(source_bag, source_slot) then
+				return core.StopStacking(L.confused)
+			end
+			if (is_account_bag(bag) and C_Item.CanBeRefunded(location))
+				or (drop.swapping and not core.CanDepositWithoutLosingRefund(bag, slot, source_bag))
+			then
+				return core.StopStacking(L.refund_protected)
+			end
+		end
+		core.PickupItem(bag, slot)
+	end
+end
 
 local function debugtime(start, ...) Debug("took", GetTime() - start, ...) end
 function core.DoMoves()
@@ -788,26 +862,8 @@ function core.DoMoves()
 		return core.StopStacking(L.confused)
 	end
 	wipe(already_queried)
-	local cursortype, cursor_itemid = GetCursorInfo()
-	if cursortype == "item" and cursor_itemid then
-		if last_itemid ~= cursor_itemid then
-			-- We didn't pick up whatever is on the cursor; things could get really screwed up if we carry on. Abort!
-			Debug("Aborted because", last_itemid or 'nil', '~=', cursor_itemid or 'nil')
-			return core.StopStacking(L.confused)
-		end
-		if move_retries < 10 then
-			local target_bag, target_slot = decode_bagslot(last_destination)
-			local _, _, target_locked = core.GetItemInfo(target_bag, target_slot)
-			if not target_locked then
-				Debug("Attempting to repeat move drop", last_itemid, target_bag, target_slot)
-				core.PickupItem(target_bag, target_slot)
-				WAIT_TIME = core.db.processing_delay
-				lock_stop = GetTime()
-				move_retries = move_retries + 1
-				return
-			end
-		end
-	end
+	if pending_drop and not finish_pending_drop() then return end
+	if GetCursorInfo() == "item" then return core.StopStacking(L.confused) end
 
 	if lock_stop then
 		Debug("Checking whether it's safe to move again")
@@ -820,6 +876,7 @@ function core.DoMoves()
 				if (GetTime() - lock_stop) > MAX_MOVE_TIME then
 					if last_move and move_retries < 4 then
 						local success, move_id = core.DoMove(last_move, true)
+						if not core.running then return end
 						Debug("Attempting to repeat entire move", last_move, success, move_id, move_retries)
 						WAIT_TIME = core.db.processing_delay
 						lock_stop = GetTime()
@@ -835,7 +892,7 @@ function core.DoMoves()
 		end
 	end
 
-	move_retries, last_itemid, last_destination, last_move, lock_stop = 0, nil, nil, nil, nil
+	move_retries, last_move, lock_stop = 0, nil, nil
 	wipe(move_tracker)
 
 	core.events:Fire("Doing_Moves", #moves, moves)
@@ -845,6 +902,7 @@ function core.DoMoves()
 	if #moves > 0 then for i=#moves, 1, -1 do
 		success, move_id, move_source, target_id, move_target, was_guild = core.DoMove(moves[i])
 		if not success then
+			if not core.running then return end
 			debugtime(start, move_id or 'unspecified') -- repurposing for debugging
 			WAIT_TIME = core.db.processing_delay
 			lock_stop = GetTime()
@@ -852,10 +910,12 @@ function core.DoMoves()
 		end
 		move_tracker[move_source] = target_id
 		move_tracker[move_target] = move_id
-		last_itemid = move_id
-		last_destination = move_target
 		last_move = moves[i]
 		table.remove(moves, i)
+		if pending_drop then
+			WAIT_TIME = core.db.processing_delay
+			return
+		end
 		if moves[i-1] then
 			-- Guild bank CursorHasItem/CursorItemInfo isn't working, so slow down for it.
 			if was_guild then
@@ -907,16 +967,17 @@ function core.DoMove(move)
 		end
 	end
 	local stack_size = select(8, C_Item.GetItemInfo(source_itemid))
+	if not stack_size then return core.StopStacking(L.confused) end
+	local merging = source_itemid == target_itemid and target_count < stack_size
+	if not core.CanDepositWithoutLosingRefund(source_bag, source_slot, target_bag)
+		or (target_itemid and not merging and not core.CanDepositWithoutLosingRefund(target_bag, target_slot, source_bag))
+	then
+		return core.StopStacking(L.refund_protected)
+	end
 
 	core.announce(2, string.format(L.moving, source_link), 1,1,1)
 
-	if
-		(source_itemid == target_itemid)
-		and
-		(target_count ~= stack_size)
-		and
-		((target_count + source_count) > stack_size)
-	then
+	if merging and (target_count + source_count) > stack_size then
 		core.SplitItem(source_bag, source_slot, stack_size - target_count)
 	else
 		core.PickupItem(source_bag, source_slot)
@@ -924,8 +985,20 @@ function core.DoMove(move)
 	local source_guildbank = is_guild_bank_bag(source_bag)
 	local target_guildbank = is_guild_bank_bag(target_bag)
 	if GetCursorInfo() == "item" then
-		-- CursorHasItem doesn't work on the guild bank
+		local key = cursor_item_key()
+		local target_key = target_itemid and slot_item_key(target_bag, target_slot)
 		core.PickupItem(target_bag, target_slot)
+		if GetCursorInfo() == "item" then
+			-- A successful swap can leave the displaced item, rather than the original, on the cursor.
+			if not key or key ~= cursor_item_key() or (not core.has_account_bank and not merging and target_itemid == source_itemid) then
+				return core.StopStacking(L.confused)
+			end
+			pending_drop = {
+				key = key, source = source, target = target, target_id = target_itemid, target_count = target_count, target_key = target_key,
+				itemid = source_itemid, final_count = merging and math.min(target_count + source_count, stack_size) or source_count,
+				swapping = target_itemid and not merging, started = GetTime(),
+			}
+		end
 	end
 
 	if source_guildbank then
@@ -935,12 +1008,7 @@ function core.DoMove(move)
 		QueryGuildBankTabIfNeeded(target_bag - 50)
 	end
 
-	if (source_itemid == target_itemid)
-		and
-		(target_count ~= stack_size)
-		and
-		((target_count + source_count) <= stack_size)
-	then
+	if merging and (target_count + source_count) <= stack_size then
 		-- we're doing a merge, so we pass back that we're not moving anything from the target slot to the source slot
 		target_itemid = nil
 	end
@@ -966,11 +1034,12 @@ end
 
 function core.StopStacking(message, r, g, b)
 	core.running = false
+	pending_drop = nil
 	core.bankrequired = false
 	core.guildbankrequired = false
 	wipe(moves)
 	wipe(move_tracker)
-	move_retries, last_itemid, lock_stop, last_destination, last_move = 0, nil, nil, nil, nil
+	move_retries, lock_stop, last_move = 0, nil, nil
 	frame:Hide()
 	if message then
 		core.announce(1, message, r or 1, g or 0, b or 0)
