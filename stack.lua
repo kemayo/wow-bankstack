@@ -107,6 +107,7 @@ function core.Stack(source_bags, target_bags, can_move)
 					and target_slot ~= source_slot -- target *isn't* source
 					and bag_stacks[target_slot] ~= bag_maxstacks[target_slot] -- target isn't full
 					and not source_used[target_slot] -- already moved from slot
+					and core.CanDepositWithoutLosingRefund(bag, slot, decode_bagslot(target_slot))
 				then
 					local full = stack_into(source_slot, target_slot, summary_table)
 					source_used[source_slot] = true
@@ -180,17 +181,8 @@ local function create_stacks(pass, families, can_move, empty)
 					end
 				end
 				if bag_ids[source] then
-					for i = 1, #empty do
-						local index = core.db.backfill and (#empty - i + 1) or i
-						local target = empty[index]
-						local target_bag = decode_bagslot(target)
-						if not rejected[target_bag] and core.CanItemGoInBag(bag, slot, target_bag) then
-							if not stack_into(source, target, pass.summary) then partials[key] = target end
-							table.remove(empty, index)
-							break
-						end
-						rejected[target_bag] = true
-					end
+					local target = core.TakeEmptySlot(empty, bag, slot, core.db.backfill, rejected)
+					if target and not stack_into(source, target, pass.summary) then partials[key] = target end
 				end
 			end
 		end
